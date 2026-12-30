@@ -30,6 +30,11 @@ Anthropic Claude was used to supply minor changes and functions, and acted as a 
 
 ## Changelog
 
+- 2026.12.30.1 -> Steam changed the API endpoint; this uses the new one
 - 2026.09.07.1 -> Added HTML output
 - 2026.09.02.3 -> Added Markdown output
 - 2026.08.30.1 -> First release: JSON-only
+
+## Known issues
+
+The HTML output is inconsistent on longer runs, and currently processes with only one thread.
