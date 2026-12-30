@@ -1,11 +1,11 @@
 const
   pkgTitle*       = "nsrp: Nim Steam Review Parser"
-  pkgVersion*     = "2026.09.07.1"
+  pkgVersion*     = "2026.12.30.1"
   pkgAuthor*      = "Michael Adams, unquietwiki@gmail.com"
   pkgDescription* = "Download Steam(TM) game reviews into three different formats"
 
 # Libraries
-import std/[httpclient, json, net, os, parseopt, re, streams, strscans, strutils, times, uri]
+import std/[httpclient, json, net, os, parseopt, re, streams, strutils, times, uri]
 import markdown
 
 # Global variables
@@ -16,13 +16,16 @@ var
 let
   timeIsNow = now().utc
 
-# Claude-generated function to isolate a substring
-proc nchars(input: string; strVal: var string; start: int; n: int): int =
-  ## Matches exactly `n` characters.
-  if start + n <= input.len:
-    strVal = input[start ..< start + n]
-    result = n
-  # else result stays 0 -> match fails (also validates the length is exactly n)
+# Render a JSON scalar as text, whether Steam sent it as a string or a number
+proc jsonText(node: JsonNode): string =
+  if node.isNil:
+    return ""
+  case node.kind
+  of JString: result = node.getStr()
+  of JInt: result = $node.getBiggestInt()
+  of JFloat: result = $node.getFloat()
+  of JBool: result = $node.getBool()
+  else: result = ""
 
 # Make sure data directory exists
 proc prepareDataDir(dirData: string) =
@@ -49,32 +52,49 @@ proc grabTitleAndReleaseDate(): (string, string) =
     client.close()
     return (title, releaseDate)
 
-# Grab JSON fragment from API
-proc grabAPIData(cursor: string, numPerPage: int = 100): string =  
-  var
-    client = newHttpClient()
-    rawData: string = ""
+# Grab one page of reviews from IUserReviewsService/GetAppReviews
+proc grabAPIData(cursor: string, numPerPage: int = 100): JsonNode =
+  var client = newHttpClient()
+  result = newJObject()
   try:
     echo "Using cursor: " & cursor
+    # Service-interface methods take their parameters as a single input_json
+    # object, and the old string options are now numeric enums.
     let
-      requestValues: string = "json=1&filter=updated&purchase_type=all&language=all&filter_offtopic_activity=1&num_per_page=" & $numPerPage & "&cursor=" & encodeUrl(cursor)
-      url: string = "https://store.steampowered.com/appreviews/" & $steamid & "?" & requestValues
-      response = client.get(url)
-    rawData = response.body
+      inputJSON = %*{
+        "appid": steamid,
+        "filter": 2,                       # k_EUserReviewsAppReviewsFilter_Updated
+        "languages": ["all"],
+        "purchase_type": 1,                # k_EUserReviewsPurchaseType_All
+        "num_per_page": numPerPage,
+        "filter_offtopic_activity": true,  # keep review bombs filtered out (the default)
+        "cursor": cursor
+      }
+      url = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?input_json=" & encodeUrl($inputJSON)
+    # No "success" field anymore, so the HTTP status is the success check.
+    # Keyless calls share a lower rate limit and get HTTP 429 when they hit it.
+    for attempt in 1 .. 3:
+      let response = client.get(url)
+      if response.code == Http200:
+        let body = parseJson(response.body)
+        # Service methods wrap their payload in a top-level "response" object
+        result = if body.hasKey("response"): body["response"] else: body
+        break
+      elif response.code == Http429 and attempt < 3:
+        echo "Rate limited by Steam (HTTP 429); retrying in " & $(5 * attempt) & " seconds ..."
+        sleep(5000 * attempt)
+      else:
+        echo "Steam returned HTTP " & $response.code
+        break
   except:
-    echo "Could not retrieve JSON appreviews data from Steam"
+    echo "Could not retrieve review data from Steam: " & getCurrentExceptionMsg()
   finally:
     client.close()
-    return rawData
 
 # Grab initial data and return as a JSON Object
 proc grabData(): (JsonNode) =
   var
-    newData: string = ""
-    rawData: string = ""
     cursor: string = "*"
-    skip: string = ""
-    oldcursor: string = ""
     arrayOfJSON = newJArray()
     newJSON = newJObject()
     totalFetched: int = 0
@@ -90,11 +110,10 @@ proc grabData(): (JsonNode) =
         if remaining <= 0:
           break
         numPerPage = min(100, remaining)
-      newData = grabAPIData(cursor, numPerPage)
-      let pageJSON = parseJson(newData)
+      let pageJSON = grabAPIData(cursor, numPerPage)
       arrayOfJSON.add(pageJSON)
       var pageCount = 0
-      if pageJSON.contains("reviews"):
+      if pageJSON.hasKey("reviews"):
         pageCount = pageJSON["reviews"].len
         totalFetched += pageCount
       echo "Page returned " & $pageCount & " reviews (requested " & $numPerPage & ")"
@@ -102,14 +121,13 @@ proc grabData(): (JsonNode) =
         break
       if pageCount < numPerPage:
         break # Steam gave back fewer than we asked for; no more data to page through
-      if scanf(newData, "$*\"cursor\":$s\"${nchars(20)}\"", skip, cursor):
-        if (cursor == oldcursor):
-          break
-        echo "More records found: " & cursor
-        rawData &= newData
-        oldcursor = cursor
-      else:
-        break # no cursor in the response; stop instead of re-requesting forever
+      # The cursor is a proper field in the parsed response now, so read it
+      # directly instead of scanning the raw text for a fixed-length value.
+      let nextCursor = pageJSON{"cursor"}.getStr()
+      if nextCursor == "" or nextCursor == cursor:
+        break # no new cursor; stop instead of re-requesting the same page
+      echo "More records found: " & nextCursor
+      cursor = nextCursor
     echo "Data pages loaded: " & $arrayOfJSON.len
 
     # Verify data is valid before proceeding to build out new, cleaner JSON to use
@@ -118,10 +136,10 @@ proc grabData(): (JsonNode) =
       newJSON.add("reviews", newJArray())
       var added = 0
       for i in 0 ..< arrayOfJSON.len:
-        for j in 0 ..< arrayOfJSON[i]["reviews"].len:
+        for review in arrayOfJSON[i]{"reviews"}.getElems():
           if (reviewLimit > 0 and added >= reviewLimit):
             break
-          newJSON["reviews"].add(arrayOfJSON[i]["reviews"][j])
+          newJSON["reviews"].add(review)
           inc added
     
   except:
@@ -138,6 +156,9 @@ proc makeMarkdown(jsonData: JsonNode, filename: string): (bool) =
   var
     titleAndRelease = grabTitleAndReleaseDate()
     streamMD = newFileStream(filename, fmWrite)
+  if not jsonData.hasKey("reviews"):
+    echo "No review data was retrieved, so there is nothing to write"
+    return false
   if not isNil(streamMD):
     # Header & summary
     streamMD.writeLine("# Steam Reviews of " & titleAndRelease[0])
@@ -155,8 +176,13 @@ proc makeMarkdown(jsonData: JsonNode, filename: string): (bool) =
       let
         activeRow = jsonData["reviews"][i]
         playtimeHrs = activeRow["author"]["playtime_forever"].getInt() / 60
-      streamMD.writeLine("### Review by: [" & activeRow["author"]["personaname"].getStr() &
-        "](" & activeRow["author"]["profile_url"].getStr() & ")")
+      # GetAppReviews documents only the author's steamid, not a persona name or
+      # profile URL, so fall back to the ID and build the profile link from it.
+      let
+        authorID = activeRow{"author"}{"steamid"}.jsonText()
+        authorName = activeRow{"author"}{"personaname"}.getStr(authorID)
+        authorURL = activeRow{"author"}{"profile_url"}.getStr("https://steamcommunity.com/profiles/" & authorID & "/")
+      streamMD.writeLine("### Review by: [" & authorName & "](" & authorURL & ")")
       streamMD.writeLine()
       # Stats
       if(activeRow["timestamp_updated"].getInt() != activeRow["timestamp_created"].getInt()):
@@ -170,9 +196,9 @@ proc makeMarkdown(jsonData: JsonNode, filename: string): (bool) =
         "**Total user reviews made:** _" & $activeRow["author"]["num_reviews"].getInt() & "_",
         "**Playtime:** _" & playtimeHrs.formatFloat(ffDecimal, 2) & " hours_"
       ]
-      if activeRow["refunded"].getBool():
+      if activeRow{"refunded"}.getBool():
         statCells.add("**REFUNDED**")
-      if activeRow["received_for_free"].getBool():
+      if activeRow{"received_for_free"}.getBool():
         statCells.add("**RECEIVED FOR FREE**")
       var sepCells = newSeq[string](statCells.len)
       for idx in 0 ..< sepCells.len:
@@ -186,8 +212,8 @@ proc makeMarkdown(jsonData: JsonNode, filename: string): (bool) =
         if(activeRow.contains("hardware")):
           streamMD.writeLine("**CPU:** _" & activeRow["hardware"]["cpu_name"].getStr().strip() & "_" &
             "; **Video Card:** _" & activeRow["hardware"]["adapter_description"].getStr() & "_" &
-            "; **VRAM (MB):** _" & $activeRow["hardware"]["vram_size"].getInt() & "_" &
-            "; **System RAM (MB):** _" & activeRow["hardware"]["system_ram"].getStr() & "_" &
+            "; **VRAM (MB):** _" & activeRow["hardware"]{"vram_size"}.jsonText() & "_" &
+            "; **System RAM (MB):** _" & activeRow["hardware"]{"system_ram"}.jsonText() & "_" &
             "; **OS:** _" & activeRow["hardware"]["os"].getStr() & "_")
         else:
           streamMD.writeLine("_No system specs provided_")
